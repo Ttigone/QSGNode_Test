@@ -18,15 +18,15 @@ class DataSource : public QObject {
  public:
   explicit DataSource(QObject *parent = nullptr);
 
-  QVector<QPointF> points() const { return m_points; }
+  QVector<QPointF> points() const { return points_; }
 
-  int maxPoints() const { return m_maxPoints; }
+  int maxPoints() const { return max_points_; }
   void setMaxPoints(int value);
 
-  int batchSize() const { return m_batchSize; }
+  int batchSize() const { return batch_size_; }
   void setBatchSize(int value);
 
-  qreal amplitude() const { return m_amplitude; }
+  qreal amplitude() const { return amplitude_; }
   void setAmplitude(qreal value);
 
  public slots:
@@ -44,10 +44,10 @@ class DataSource : public QObject {
   void generateData();
 
  private:
-  QVector<QPointF> m_points;
-  QTimer m_timer;
-  qreal m_time = 0;
-  int m_maxPoints = 10000000;  // 保存的最大点数
-  int m_batchSize = 200;       // 每次生成批量
-  qreal m_amplitude = 100.0;   // 信号幅度
+  QVector<QPointF> points_;
+  QTimer timer_;
+  qreal time_ = 0;
+  int max_points_ = 10000000;  // 保存的最大点数, 1000 万
+  int batch_size_ = 20000;     // 每次生成批量
+  qreal amplitude_ = 100.0;    // 信号幅度, 振幅
 };

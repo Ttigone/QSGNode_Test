@@ -33,6 +33,9 @@ class GLPlotItem : public QQuickItem {
   Q_PROPERTY(bool showGrid READ showGrid WRITE setShowGrid NOTIFY
                  showGridChanged)  // 新增：显示网格线
 
+  Q_PROPERTY(QVariantList xAxisTicks READ xAxisTicks NOTIFY axisTicksChanged)
+  Q_PROPERTY(QVariantList yAxisTicks READ yAxisTicks NOTIFY axisTicksChanged)
+
  public:
   explicit GLPlotItem(QQuickItem *parent = nullptr);
 
@@ -63,6 +66,9 @@ class GLPlotItem : public QQuickItem {
   bool showGrid() const { return m_showGrid; }
   void setShowGrid(bool show);
 
+  QVariantList xAxisTicks() const { return m_xAxisTicks; }
+  QVariantList yAxisTicks() const { return m_yAxisTicks; }
+
   Q_INVOKABLE void resetTransform();
 
  signals:
@@ -75,6 +81,7 @@ class GLPlotItem : public QQuickItem {
   void batchSizeChanged();
   void showAllDataChanged();
   void showGridChanged();
+  void axisTicksChanged();
 
  protected:
   // 绘制节点函数
@@ -92,13 +99,22 @@ class GLPlotItem : public QQuickItem {
  private:
   void drawAxisTicks(QSGNode *parent);
 
-  /// @brief 查找悬停点附近的最近点
-  /// @param mousePos
-  /// @param maxDist
-  /// @param found
-  /// @return
   QPointF findNearestPointOnCurve(const QPointF &mousePos, qreal maxDist,
                                   bool &found);
+
+  // 内存优化方法
+  void updateSampledPoints();
+  QVector<QPointF> getVisiblePoints() const;
+  int calculateOptimalSampleCount() const;
+
+  void drawAxes(QSGNode *parent);
+  void drawAxisLabels(QSGNode *parent);
+  QString formatAxisValue(qreal value) const;
+
+  void updateAxisTicks();
+  // 计算合适的刻度间隔
+  qreal calculateNiceTickSpacing(qreal range, int targetTicks = 8) const;
+  qreal calculateDataRange() const;
 
  private:
   QVector<QPointF> m_points;
@@ -122,4 +138,11 @@ class GLPlotItem : public QQuickItem {
   int m_targetSamples = 4000;  // 目标采样点数
   int m_batchSize = 200;       // 批处理大小
   bool m_showAllData = true;   // 是否显示所有历史数据
+
+  QVector<QPointF> m_sampledPoints;  // 采样后的点
+  bool m_needsResample = true;       // 是否需要重新采样
+  qreal m_lastViewportScale = 1.0;   // 上次采样时的缩放比例
+
+  QVariantList m_xAxisTicks;
+  QVariantList m_yAxisTicks;
 };

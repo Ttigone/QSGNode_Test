@@ -4,101 +4,66 @@
 #include <QtMath>
 
 DataSource::DataSource(QObject *parent) : QObject(parent) {
-  connect(&m_timer, &QTimer::timeout, this, &DataSource::generateData);
-  m_timer.setInterval(33);  // 30 FPS
+  // 定时生成输出模拟数据
+  connect(&timer_, &QTimer::timeout, this, &DataSource::generateData);
+  timer_.setInterval(20);  // 50 FPS
 }
 
-void DataSource::start() { m_timer.start(); }
+void DataSource::start() { timer_.start(); }
 
-void DataSource::stop() { m_timer.stop(); }
+void DataSource::stop() { timer_.stop(); }
 
 void DataSource::reset() {
-  m_points.clear();
-  m_time = 0;
+  points_.clear();
+  time_ = 0;
   emit pointsChanged();
 }
 
 void DataSource::setMaxPoints(int value) {
-  if (m_maxPoints != value && value > 0) {
-    m_maxPoints = value;
+  if (max_points_ != value && value > 0) {
+    max_points_ = value;
     emit maxPointsChanged();
   }
 }
 
 void DataSource::setBatchSize(int value) {
-  if (m_batchSize != value && value > 0) {
-    m_batchSize = value;
+  if (batch_size_ != value && value > 0) {
+    batch_size_ = value;
     emit batchSizeChanged();
   }
 }
 
 void DataSource::setAmplitude(qreal value) {
-  if (!qFuzzyCompare(m_amplitude, value) && value > 0) {
-    m_amplitude = value;
+  if (!qFuzzyCompare(amplitude_, value) && value > 0) {
+    amplitude_ = value;
     emit amplitudeChanged();
   }
 }
 
-// void DataSource::generateData() {
-//   // 分块生成数据
-//   const int batchSize = 200;
-//   const qreal dt = 0.01;
-//   if (m_points.capacity() < m_maxPoints) m_points.reserve(m_maxPoints);
-
-//   // for (int i = 0; i < batchSize; ++i) {
-//   //   qreal x = m_time;
-//   //   // 连续浮点噪声，避免点整值重合
-//   //   qreal jitter = QRandomGenerator::global()->generateDouble() * 40.0
-//   //   - 20.0; qreal y = qSin(x) * 100 + jitter; m_points.append(QPointF(x,
-//   y));
-//   //   m_time += dt;
-//   // }
-
-//   for (int i = 0; i < batchSize; ++i) {
-//     qreal x = m_time;  // 起始时间
-//     // qreal y = qSin(x) * 100.0;
-//     qreal y = qSin(x);
-//     // 可选微扰（取消注释以恢复抖动）
-//     // qreal jitter = QRandomGenerator::global()->generateDouble() * 2.0
-//     - 1.0;
-//     // y += jitter;
-//     m_points.append(QPointF(x, y));
-//     m_time += dt;
-//   }
-
-//   if (m_points.size() > m_maxPoints) {
-//     int removeCount = m_points.size() - m_maxPoints;  // 移除所点数, 重新绘制
-//     m_points.remove(0, removeCount);
-//   }
-
-//   emit pointsChanged();
-// }
-
 void DataSource::generateData() {
-  // 分块生成数据
   const qreal dt = 0.01;
-  if (m_points.capacity() < m_maxPoints) m_points.reserve(m_maxPoints);
 
-  for (int i = 0; i < m_batchSize; ++i) {
-    qreal x = m_time;
-
-    // 混合正弦信号，让其更有变化
-    qreal y = qSin(x) * m_amplitude + qSin(x * 0.3) * m_amplitude * 0.3 +
-              qSin(x * 3.7) * m_amplitude * 0.1;
-
-    // 添加随机噪声（使曲线不那么完美，更自然）
-    qreal jitter =
-        QRandomGenerator::global()->generateDouble() * m_amplitude * 0.05;
-    y += jitter;
-
-    m_points.append(QPointF(x, y));
-    m_time += dt;
+  if (points_.capacity() < max_points_) {
+    points_.reserve(max_points_);
   }
 
-  // 当超出最大点数时，移除旧的点
-  if (m_points.size() > m_maxPoints) {
-    int removeCount = m_points.size() - m_maxPoints;
-    m_points.remove(0, removeCount);
+  for (int i = 0; i < batch_size_; ++i) {
+    qreal x = time_;
+    // 根据不同的振幅生成不同的波形
+    qreal y;
+    if (amplitude_ == 100) {
+      y = qSin(x) * amplitude_;  // 正弦波
+    } else {
+      y = qCos(x * 0.5) * amplitude_;  // 余弦波，频率稍低
+    }
+
+    points_.append(QPointF(x, y));
+    time_ += dt;
+  }
+
+  if (points_.size() > max_points_) {
+    int removeCount = points_.size() - max_points_;
+    points_.remove(0, removeCount);
   }
 
   emit pointsChanged();

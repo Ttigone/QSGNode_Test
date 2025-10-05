@@ -16,6 +16,7 @@ GLPlotItem::GLPlotItem(QQuickItem *parent) : QQuickItem(parent) {
 void GLPlotItem::setPoints(const QVector<QPointF> &points) {
   if (m_points == points) return;
   m_points = points;
+  m_needsResample = true;  // 标记需要重新采样
   emit pointsChanged();
   update();
 }
@@ -85,61 +86,34 @@ void GLPlotItem::resetTransform() {
   update();
 }
 
-// QSGNode *GLPlotItem::updatePaintNode(QSGNode *oldNode,
-//                                      QQuickItem::UpdatePaintNodeData *data) {
-//   Q_UNUSED(data);
-
-//   QSGGeometryNode *node = static_cast<QSGGeometryNode *>(oldNode);
-//   if (!node) {
-//     node = new QSGGeometryNode;
-//     auto *geometry = new
-//     QSGGeometry(QSGGeometry::defaultAttributes_Point2D(),
-//                                      m_points.size());
-//     geometry->setLineWidth(2.0f);
-//     geometry->setDrawingMode(GL_LINE_STRIP);
-//     node->setGeometry(geometry);
-//     node->setFlag(QSGNode::OwnsGeometry);
-
-//     auto *material = new QSGFlatColorMaterial;
-//     material->setColor(Qt::blue);
-//     node->setMaterial(material);
-//     node->setFlag(QSGNode::OwnsMaterial);
-//   }
-
-//   auto *geometry = node->geometry();
-//   geometry->allocate(m_points.size());
-//   auto *vertices = geometry->vertexDataAsPoint2D();
-
-//   // 坐标变换（缩放 + 平移）
-//   for (int i = 0; i < m_points.size(); ++i) {
-//     qreal x = (m_points[i].x() + m_offsetX) * m_scaleX;
-//     qreal y = height() - (m_points[i].y() + m_offsetY) * m_scaleY;
-//     vertices[i].x = x;
-//     vertices[i].y = y;
-//   }
-
-//   node->markDirty(QSGNode::DirtyGeometry);
-//   return node;
-// }
-
 QSGNode *GLPlotItem::updatePaintNode(QSGNode *oldNode,
                                      QQuickItem::UpdatePaintNodeData *data) {
   Q_UNUSED(data);
 
   QSGNode *root = oldNode;
-  QSGGeometryNode *lineNode = nullptr;        // 主曲线
-  QSGGeometryNode *crossNode = nullptr;       // 十字交叉线
-  QSGGeometryNode *baselineNode = nullptr;    // 基础曲线
-  QSGNode *gridNode = nullptr;                // 新增：网格节点
-  QSGGeometryNode *hoverPointNode = nullptr;  // 新增：悬停点标记
+  QSGClipNode *clipNode = nullptr;
+  QSGGeometryNode *lineNode = nullptr;
+  QSGGeometryNode *crossNode = nullptr;
+  QSGGeometryNode *baselineNode = nullptr;
+  QSGNode *gridNode = nullptr;
+  QSGGeometryNode *hoverPointNode = nullptr;
 
   if (!root) {
     root = new QSGNode;
-    // 网格节点（作为容器）
-    gridNode = new QSGNode;
-    root->appendChildNode(gridNode);
 
-    // baseline 节点 (y=0), 2 顶点
+    // 创建裁剪节点，限制绘制范围在控件边界内
+    clipNode = new QSGClipNode;
+    clipNode->setIsRectangular(true);
+    clipNode->setClipRect(QRectF(0, 0, width(), height()));
+    root->appendChildNode(clipNode);
+
+    // 所有绘制节点都作为裁剪节点的子节点
+    // 1. 网格节点（第0个子节点）
+    gridNode = new QSGNode;
+    // root->appendChildNode(gridNode);
+    clipNode->appendChildNode(gridNode);
+
+    // 2. 基准线节点（第1个子节点）
     baselineNode = new QSGGeometryNode;
     auto *baseGeom =
         new QSGGeometry(QSGGeometry::defaultAttributes_Point2D(), 2);
@@ -147,15 +121,16 @@ QSGNode *GLPlotItem::updatePaintNode(QSGNode *oldNode,
     baselineNode->setGeometry(baseGeom);
     baselineNode->setFlag(QSGNode::OwnsGeometry);
     auto *baseMat = new QSGFlatColorMaterial;
-    baseMat->setColor(QColor(200, 200, 200));  // 浅灰线
+    baseMat->setColor(QColor(200, 200, 200));
     baselineNode->setMaterial(baseMat);
     baselineNode->setFlag(QSGNode::OwnsMaterial);
-    root->appendChildNode(baselineNode);
+    // root->appendChildNode(baselineNode);
+    clipNode->appendChildNode(baselineNode);
 
-    // 主曲线节点
+    // 3. 主曲线节点（第2个子节点）
     lineNode = new QSGGeometryNode;
-    auto *lineGeom = new QSGGeometry(QSGGeometry::defaultAttributes_Point2D(),
-                                     m_points.size());
+    auto *lineGeom =
+        new QSGGeometry(QSGGeometry::defaultAttributes_Point2D(), 0);
     lineGeom->setLineWidth(2.0f);
     lineGeom->setDrawingMode(GL_LINE_STRIP);
     lineNode->setGeometry(lineGeom);
@@ -164,9 +139,10 @@ QSGNode *GLPlotItem::updatePaintNode(QSGNode *oldNode,
     lineMat->setColor(Qt::blue);
     lineNode->setMaterial(lineMat);
     lineNode->setFlag(QSGNode::OwnsMaterial);
-    root->appendChildNode(lineNode);
+    // root->appendChildNode(lineNode);
+    clipNode->appendChildNode(lineNode);
 
-    // 悬停点标记（小圆点或十字）
+    // 4. 悬停点标记（第3个子节点）
     hoverPointNode = new QSGGeometryNode;
     auto *hoverGeom =
         new QSGGeometry(QSGGeometry::defaultAttributes_Point2D(), 0);
@@ -177,24 +153,10 @@ QSGNode *GLPlotItem::updatePaintNode(QSGNode *oldNode,
     hoverMat->setColor(Qt::yellow);
     hoverPointNode->setMaterial(hoverMat);
     hoverPointNode->setFlag(QSGNode::OwnsMaterial);
-    root->appendChildNode(hoverPointNode);
+    // root->appendChildNode(hoverPointNode);
+    clipNode->appendChildNode(hoverPointNode);
 
-    // // 十字（crosshair）节点：两条线 -> 4 顶点 (GL_LINES)
-    // crossNode = new QSGGeometryNode;
-    // auto *crossGeom =
-    //     new QSGGeometry(QSGGeometry::defaultAttributes_Point2D(), 4);
-    // crossGeom->setDrawingMode(GL_LINES);
-    // // 初始不绘制：分配 0 顶点
-    // crossGeom->allocate(0);
-    // crossNode->setGeometry(crossGeom);
-    // crossNode->setFlag(QSGNode::OwnsGeometry);
-    // auto *crossMat = new QSGFlatColorMaterial;
-    // crossMat->setColor(Qt::red);
-    // crossNode->setMaterial(crossMat);
-    // crossNode->setFlag(QSGNode::OwnsMaterial);
-    // // crossNode->setEnabled(false);  // 初始隐藏
-    // root->appendChildNode(crossNode);
-    // 十字线（鼠标位置）
+    // 5. 十字线节点（第4个子节点）
     crossNode = new QSGGeometryNode;
     auto *crossGeom =
         new QSGGeometry(QSGGeometry::defaultAttributes_Point2D(), 0);
@@ -205,475 +167,256 @@ QSGNode *GLPlotItem::updatePaintNode(QSGNode *oldNode,
     crossMat->setColor(Qt::red);
     crossNode->setMaterial(crossMat);
     crossNode->setFlag(QSGNode::OwnsMaterial);
-    root->appendChildNode(crossNode);
+    root->appendChildNode(crossNode);  // root 不受裁剪限制
 
   } else {
-    // // 从 root 的子节点恢复
-    // lineNode = static_cast<QSGGeometryNode *>(root->firstChild());
-    // // baseline 位于 second child（在创建时顺序为 line, baseline, cross）
-    // QSGNode *second = lineNode ? lineNode->nextSibling() : nullptr;
-    // if (second) baselineNode = static_cast<QSGGeometryNode *>(second);
-    // if (lineNode) {
-    //   QSGNode *next = lineNode->nextSibling();
-    //   if (next) crossNode = static_cast<QSGGeometryNode *>(next);
-    //   // next 指向 baseline 或 cross，cross 在 third
-    //   if (next) {
-    //     // next 为 baseline，baseline 的 next 为 cross
-    //     QSGNode *third = next->nextSibling();
-    //     if (third) crossNode = static_cast<QSGGeometryNode *>(third);
-    //   }
+    // 安全地恢复子节点
+    if (root->childCount() >= 2) {
+      clipNode = static_cast<QSGClipNode *>(root->childAtIndex(0));
+      crossNode = static_cast<QSGGeometryNode *>(root->childAtIndex(1));
+      // 更新裁剪矩形大小，适应窗口变化
+      if (clipNode) {
+        clipNode->setClipRect(QRectF(0, 0, width(), height()));
+
+        // 从裁剪节点获取子节点
+        if (clipNode->childCount() >= 4) {
+          gridNode = clipNode->childAtIndex(0);
+          baselineNode =
+              static_cast<QSGGeometryNode *>(clipNode->childAtIndex(1));
+          lineNode = static_cast<QSGGeometryNode *>(clipNode->childAtIndex(2));
+          hoverPointNode =
+              static_cast<QSGGeometryNode *>(clipNode->childAtIndex(3));
+        }
+      }
+    }
+
+    // // 更新裁剪矩形
+    // if (clipNode) {
+    //   clipNode->setClipRect(QRectF(0, 0, width(), height()));
     // }
-    // // 如果结构被破坏，简单返回 oldNode（防御性）
-    // if (!lineNode) return root;
-    // 从已有节点获取子节点
-    gridNode = root->childAtIndex(0);
-    baselineNode = static_cast<QSGGeometryNode *>(root->childAtIndex(1));
-    lineNode = static_cast<QSGGeometryNode *>(root->childAtIndex(2));
-    hoverPointNode = static_cast<QSGGeometryNode *>(root->childAtIndex(3));
-    crossNode = static_cast<QSGGeometryNode *>(root->childAtIndex(4));
+    // 如果节点结构损坏，重新创建
+    if (!clipNode || !gridNode || !baselineNode || !lineNode ||
+        !hoverPointNode || !crossNode) {
+      qWarning("GLPlotItem: Node structure corrupted, recreating...");
+      delete root;
+      return updatePaintNode(nullptr, data);
+    }
   }
 
-  // auto *lineGeom = lineNode->geometry();
-  // // 下采样策略：依据像素宽度决定采样数量，目标约为 2 个采样/像素
-  // int pixelW = qMax(1, int(width()));
-  // int targetSamples = pixelW * 2;  // 每像素约2个点，保持曲线平滑
-  // int n = m_points.size();
-  // if (n == 0) {
-  //   lineGeom->allocate(0);
-  // } else {
-  //   // 选择绘制最近的一段历史数据（显示尾部 recent）
-  //   int maxWant = qMax(1, targetSamples);
-  //   int start = qMax(0, n - maxWant);
-  //   int range = n - start;
-  //   int step = 1;
-  //   if (range > targetSamples)
-  //     step = (range + targetSamples - 1) / targetSamples;
-
-  //   // 计算实际样本数
-  //   int samples = 0;
-  //   for (int idx = start; idx < n; idx += step) ++samples;
-
-  //   lineGeom->allocate(samples);
-  //   auto *vertices = lineGeom->vertexDataAsPoint2D();
-  //   int vi = 0;
-  //   for (int idx = start; idx < n; idx += step) {
-  //     qreal x = (m_points[idx].x() + m_offsetX) * m_scaleX;
-  //     qreal y = height() - (m_points[idx].y() + m_offsetY) * m_scaleY;
-  //     vertices[vi].x = x;
-  //     vertices[vi].y = y;
-  //     ++vi;
-  //   }
-  // }
-  // lineNode->markDirty(QSGNode::DirtyGeometry);
-
-  // 清除并重建网格
+  // 清除并重建网格（安全检查）
   if (gridNode) {
     QSGNode *child;
-    while ((child = gridNode->firstChild())) delete child;
+    while ((child = gridNode->firstChild())) {
+      gridNode->removeChildNode(child);
+      delete child;
+    }
 
-    // 如果启用网格，绘制坐标刻度
     if (m_showGrid) {
       drawAxisTicks(gridNode);
     }
   }
 
-  // // 改进：显示所有历史数据，而不仅是最新点
-  // auto *lineGeom = lineNode->geometry();
-  // int n = m_points.size();
-  // if (n == 0) {
-  //   lineGeom->allocate(0);
-  // } else {
-  //   // 根据当前缩放计算最佳的采样策略
-  //   int pixelW = qMax(1, int(width()));
-  //   int targetSamples = m_targetSamples;
-
-  //   // 确定数据范围 - 改进：按当前视图范围采样（全部历史 or 最近）
-  //   int start = 0, end = n;
-
-  //   // m_showAllData=false 时只显示最新的部分数据
-  //   if (!m_showAllData) {
-  //     start = qMax(0, n - targetSamples);
-  //   }
-
-  //   int range = end - start;
-  //   int step = 1;
-
-  //   // 如果点太多，按比例下采样
-  //   if (range > targetSamples) {
-  //     step = (range + targetSamples - 1) / targetSamples;
-  //   }
-
-  //   // 计算实际需要采样的点数
-  //   int samples = 0;
-  //   for (int idx = start; idx < end; idx += step) samples++;
-
-  //   // 分配顶点缓冲，这里使用 VBO 优化大量点绘制
-  //   lineGeom->allocate(samples);
-  //   auto *vertices = lineGeom->vertexDataAsPoint2D();
-
-  //   // 填充顶点数据
-  //   int vi = 0;
-  //   for (int idx = start; idx < end; idx += step) {
-  //     qreal x = (m_points[idx].x() + m_offsetX) * m_scaleX;
-  //     qreal y = height() - (m_points[idx].y() + m_offsetY) * m_scaleY;
-  //     vertices[vi].x = x;
-  //     vertices[vi].y = y;
-  //     ++vi;
-  //   }
-  // }
-  // lineNode->markDirty(QSGNode::DirtyGeometry);
-
-  // // 更新 baseline（y=0）
-  // if (baselineNode) {
-  //   qreal y0 = height() - (0.0 + m_offsetY) * m_scaleY;
-  //   auto *bg = baselineNode->geometry();
-  //   bg->allocate(2);
-  //   auto *bv = bg->vertexDataAsPoint2D();
-  //   bv[0].x = 0;
-  //   bv[0].y = y0;
-  //   bv[1].x = width();
-  //   bv[1].y = y0;
-  //   baselineNode->markDirty(QSGNode::DirtyGeometry);
-  // }
-
   // 更新基准线 y=0
-  if (baselineNode) {
+  if (baselineNode && baselineNode->geometry()) {
     qreal y0 = height() - (0.0 + m_offsetY) * m_scaleY;
     auto *bg = baselineNode->geometry();
+
+    // 基准线现在被裁剪节点限制，可以安全绘制
     bg->allocate(2);
     auto *bv = bg->vertexDataAsPoint2D();
-    bv[0].x = 0;
-    bv[0].y = y0;
-    bv[1].x = width();
-    bv[1].y = y0;
+    if (bv) {
+      bv[0].x = -width();  // 扩展绘制范围，让裁剪节点处理边界
+      bv[0].y = y0;
+      bv[1].x = width() * 2;
+      bv[1].y = y0;
+    }
     baselineNode->markDirty(QSGNode::DirtyGeometry);
   }
 
-  // 更新 crosshair：如果鼠标在 item 内（mouseDataPos 有效），绘制十字
-  // if (crossNode) {
-  //   bool showCross =
-  //       !qIsNaN(mouse_data_pos_.x()) && !qIsNaN(mouse_data_pos_.y());
-  //   crossNode->setEnabled(showCross);
-  //   if (showCross) {
-  //     // cross 位置采用鼠标屏幕坐标（更直观跟随鼠标）
-  //     // 将数据坐标映射回屏幕坐标（反变换）
-  //     qreal sx = (mouse_data_pos_.x() + m_offsetX) * m_scaleX;
-  //     qreal sy = height() - (mouse_data_pos_.y() + m_offsetY) * m_scaleY;
+  // 更新主曲线
+  if (lineNode && lineNode->geometry()) {
+    auto *lineGeom = lineNode->geometry();
+    int n = m_points.size();
 
-  //     auto *crossGeom = crossNode->geometry();
-  //     crossGeom->allocate(4);
-  //     auto *cv = crossGeom->vertexDataAsPoint2D();
-  //     // 垂直线
-  //     cv[0].x = sx;
-  //     cv[0].y = 0;
-  //     cv[1].x = sx;
-  //     cv[1].y = height();
-  //     // 水平线
-  //     cv[2].x = 0;
-  //     cv[2].y = sy;
-  //     cv[3].x = width();
-  //     cv[3].y = sy;
-  //     crossNode->markDirty(QSGNode::DirtyGeometry);
-  //   }
-  // }
+    if (n == 0) {
+      lineGeom->allocate(0);
+    } else {
+      // 限制最大绘制点数，避免内存问题
+      int maxRenderPoints = qMin(n, 20000);
+      int step = qMax(1, n / maxRenderPoints);
+      int actualPoints = (n + step - 1) / step;
 
-  // if (crossNode) {
-  //   bool showCross =
-  //       !qIsNaN(mouse_data_pos_.x()) && !qIsNaN(mouse_data_pos_.y());
-  //   if (showCross) {
-  //     // cross 位置采用鼠标屏幕坐标（更直观跟随鼠标）
-  //     qreal sx = (mouse_data_pos_.x() + m_offsetX) * m_scaleX;
-  //     qreal sy = height() - (mouse_data_pos_.y() + m_offsetY) * m_scaleY;
+      if (actualPoints > 0) {
+        lineGeom->allocate(actualPoints);
+        auto *vertices = lineGeom->vertexDataAsPoint2D();
 
-  //     auto *crossGeom = crossNode->geometry();
-  //     crossGeom->allocate(4);
-  //     auto *cv = crossGeom->vertexDataAsPoint2D();
-  //     // 垂直线
-  //     cv[0].x = sx;
-  //     cv[0].y = 0;
-  //     cv[1].x = sx;
-  //     cv[1].y = height();
-  //     // 水平线
-  //     cv[2].x = 0;
-  //     cv[2].y = sy;
-  //     cv[3].x = width();
-  //     cv[3].y = sy;
-  //     crossNode->markDirty(QSGNode::DirtyGeometry);
-  //   } else {
-  //     // 隐藏时把几何顶点数设为 0
-  //     auto *crossGeom = crossNode->geometry();
-  //     if (crossGeom) {
-  //       crossGeom->allocate(0);
-  //       crossNode->markDirty(QSGNode::DirtyGeometry);
-  //     }
-  //   }
-  // }
-  // if (crossNode) {
-  //   bool showCross =
-  //       !qIsNaN(m_mouseScreenPos.x()) && !qIsNaN(m_mouseScreenPos.y());
-  //   if (showCross) {
-  //     qreal sx = m_mouseScreenPos.x();
-  //     qreal sy = m_mouseScreenPos.y();
-  //     auto *cg = crossNode->geometry();
-  //     cg->allocate(4);
-  //     auto *cv = cg->vertexDataAsPoint2D();
-  //     // 垂直线
-  //     cv[0].x = sx;
-  //     cv[0].y = 0;
-  //     cv[1].x = sx;
-  //     cv[1].y = height();
-  //     // 水平线
-  //     cv[2].x = 0;
-  //     cv[2].y = sy;
-  //     cv[3].x = width();
-  //     cv[3].y = sy;
-  //     crossNode->markDirty(QSGNode::DirtyGeometry);
-  //   } else {
-  //     auto *cg = crossNode->geometry();
-  //     if (cg) {
-  //       cg->allocate(0);
-  //       crossNode->markDirty(QSGNode::DirtyGeometry);
-  //     }
-  //   }
-  // }
+        if (vertices) {
+          int vi = 0;
+          for (int i = 0; i < n && vi < actualPoints; i += step) {
+            qreal x = (m_points[i].x() + m_offsetX) * m_scaleX * m_scaleXOnly;
+            qreal y = height() - (m_points[i].y() + m_offsetY) * m_scaleY;
 
-  // // 更新 crosshair
-  // if (crossNode) {
-  //   bool showCross =
-  //       !qIsNaN(m_mouseScreenPos.x()) && !qIsNaN(m_mouseScreenPos.y());
-  //   if (showCross) {
-  //     qreal sx = m_mouseScreenPos.x();
-  //     qreal sy = m_mouseScreenPos.y();
-  //     auto *cg = crossNode->geometry();
-  //     cg->allocate(4);
-  //     auto *cv = cg->vertexDataAsPoint2D();
-  //     // 垂直线
-  //     cv[0].x = sx;
-  //     cv[0].y = 0;
-  //     cv[1].x = sx;
-  //     cv[1].y = height();
-  //     // 水平线
-  //     cv[2].x = 0;
-  //     cv[2].y = sy;
-  //     cv[3].x = width();
-  //     cv[3].y = sy;
-  //     crossNode->markDirty(QSGNode::DirtyGeometry);
-  //   } else {
-  //     auto *cg = crossNode->geometry();
-  //     if (cg) {
-  //       cg->allocate(0);
-  //       crossNode->markDirty(QSGNode::DirtyGeometry);
-  //     }
-  //   }
-  // }
+            // 现在可以绘制任意范围的点，裁剪节点会处理边界
+            vertices[vi].x = x;
+            vertices[vi].y = y;
+            ++vi;
+          }
 
-  // // hovered 点标记（如果有）
-  // if (hoverNode) {
-  //   bool showHover = !qIsNaN(m_hoveredPoint.x()) &&
-  //   !qIsNaN(m_hoveredPoint.y()); if (showHover) {
-  //     // 将 hovered 数据点映射到屏幕坐标
-  //     qreal sx = (m_hoveredPoint.x() + m_offsetX) * m_scaleX;
-  //     qreal sy = height() - (m_hoveredPoint.y() + m_offsetY) * m_scaleY;
-  //     const qreal r = 6.0;  // 标记半径
-  //     auto *hg = hoverNode->geometry();
-  //     hg->allocate(4);
-  //     auto *hv = hg->vertexDataAsPoint2D();
-  //     // 小十字
-  //     hv[0].x = sx - r;
-  //     hv[0].y = sy;
-  //     hv[1].x = sx + r;
-  //     hv[1].y = sy;
-  //     hv[2].x = sx;
-  //     hv[2].y = sy - r;
-  //     hv[3].x = sx;
-  //     hv[3].y = sy + r;
-  //     hoverNode->markDirty(QSGNode::DirtyGeometry);
-  //   } else {
-  //     auto *hg = hoverNode->geometry();
-  //     if (hg) {
-  //       hg->allocate(0);
-  //       hoverNode->markDirty(QSGNode::DirtyGeometry);
-  //     }
-  //   }
-  // }
-  // 更新主曲线（使用新的缩放因子m_scaleXOnly）
-  auto *lineGeom = lineNode->geometry();
-  int n = m_points.size();
-  if (n == 0) {
-    lineGeom->allocate(0);
-  } else {
-    // 根据当前缩放计算采样
-    int pixelW = qMax(1, int(width()));
-    int targetSamples = m_targetSamples;
-
-    int start = 0, end = n;
-
-    if (!m_showAllData) {
-      start = qMax(0, n - targetSamples);
+          // 如果实际使用的点数少于分配的，重新调整
+          if (vi < actualPoints) {
+            lineGeom->allocate(vi);
+          }
+        }
+      }
     }
-
-    int range = end - start;
-    int step = 1;
-
-    if (range > targetSamples) {
-      step = (range + targetSamples - 1) / targetSamples;
-    }
-
-    int samples = 0;
-    for (int idx = start; idx < end; idx += step) samples++;
-
-    lineGeom->allocate(samples);
-    auto *vertices = lineGeom->vertexDataAsPoint2D();
-
-    int vi = 0;
-    for (int idx = start; idx < end; idx += step) {
-      qreal x = (m_points[idx].x() + m_offsetX) * m_scaleX *
-                m_scaleXOnly;  // 应用X轴单独缩放
-      qreal y = height() - (m_points[idx].y() + m_offsetY) * m_scaleY;
-      vertices[vi].x = x;
-      vertices[vi].y = y;
-      ++vi;
-    }
+    lineNode->markDirty(QSGNode::DirtyGeometry);
   }
-  lineNode->markDirty(QSGNode::DirtyGeometry);
 
-  // 更新悬停点标记（小十字或圆点）
-  if (hoverPointNode) {
+  // 更新悬停点标记（安全检查）
+  if (hoverPointNode && hoverPointNode->geometry()) {
+    auto *hg = hoverPointNode->geometry();
     bool showHover = !qIsNaN(m_hoveredPoint.x()) && !qIsNaN(m_hoveredPoint.y());
     if (showHover) {
       qreal sx = (m_hoveredPoint.x() + m_offsetX) * m_scaleX * m_scaleXOnly;
       qreal sy = height() - (m_hoveredPoint.y() + m_offsetY) * m_scaleY;
+      const qreal r = 6.0;
 
-      const qreal r = 6.0;  // 标记大小
-      auto *hg = hoverPointNode->geometry();
-      hg->allocate(8);  // 十字 + 小圆（近似）
+      hg->allocate(4);  // 简化为十字，避免复杂几何
       auto *hv = hg->vertexDataAsPoint2D();
-
-      // 十字
-      hv[0].x = sx - r;
-      hv[0].y = sy;
-      hv[1].x = sx + r;
-      hv[1].y = sy;
-      hv[2].x = sx;
-      hv[2].y = sy - r;
-      hv[3].x = sx;
-      hv[3].y = sy + r;
-
-      // 小圆（用4条短线近似，也可以添加更多线段做更平滑的圆）
-      hv[4].x = sx - r / 2;
-      hv[4].y = sy - r / 2;
-      hv[5].x = sx + r / 2;
-      hv[5].y = sy - r / 2;
-
-      hv[6].x = sx + r / 2;
-      hv[6].y = sy - r / 2;
-      hv[7].x = sx + r / 2;
-      hv[7].y = sy + r / 2;
-
-      hoverPointNode->markDirty(QSGNode::DirtyGeometry);
+      if (hv) {
+        hv[0].x = sx - r;
+        hv[0].y = sy;
+        hv[1].x = sx + r;
+        hv[1].y = sy;
+        hv[2].x = sx;
+        hv[2].y = sy - r;
+        hv[3].x = sx;
+        hv[3].y = sy + r;
+      }
     } else {
-      auto *hg = hoverPointNode->geometry();
       hg->allocate(0);
-      hoverPointNode->markDirty(QSGNode::DirtyGeometry);
     }
+    hoverPointNode->markDirty(QSGNode::DirtyGeometry);
   }
 
-  // 更新鼠标十字线
-  if (crossNode) {
-    bool showCross =
-        !qIsNaN(m_mouseScreenPos.x()) && !qIsNaN(m_mouseScreenPos.y());
-    if (showCross) {
-      qreal sx = m_mouseScreenPos.x();
-      qreal sy = m_mouseScreenPos.y();
-      auto *cg = crossNode->geometry();
-      cg->allocate(4);
-      auto *cv = cg->vertexDataAsPoint2D();
-      // 垂直线
-      cv[0].x = sx;
-      cv[0].y = 0;
-      cv[1].x = sx;
-      cv[1].y = height();
-      // 水平线
-      cv[2].x = 0;
-      cv[2].y = sy;
-      cv[3].x = width();
-      cv[3].y = sy;
-      crossNode->markDirty(QSGNode::DirtyGeometry);
+  // 更新十字线（不受裁剪限制，可以跨越整个控件）
+  if (crossNode && crossNode->geometry()) {
+    auto *crossGeom = crossNode->geometry();
+    if (!qIsNaN(m_mouseScreenPos.x()) && !qIsNaN(m_mouseScreenPos.y())) {
+      crossGeom->allocate(4);
+      auto *vertices = crossGeom->vertexDataAsPoint2D();
+      if (vertices) {
+        // 水平线
+        vertices[0].x = 0;
+        vertices[0].y = m_mouseScreenPos.y();
+        vertices[1].x = width();
+        vertices[1].y = m_mouseScreenPos.y();
+        // 垂直线
+        vertices[2].x = m_mouseScreenPos.x();
+        vertices[2].y = 0;
+        vertices[3].x = m_mouseScreenPos.x();
+        vertices[3].y = height();
+      }
     } else {
-      auto *cg = crossNode->geometry();
-      cg->allocate(0);
-      crossNode->markDirty(QSGNode::DirtyGeometry);
+      crossGeom->allocate(0);
     }
+    crossNode->markDirty(QSGNode::DirtyGeometry);
   }
 
+  updateAxisTicks();
   return root;
 }
 
 void GLPlotItem::mousePressEvent(QMouseEvent *event) {
   if (event->button() == Qt::LeftButton) {
+    m_lastMousePos = event->position();
     m_panning = true;
-    m_lastMousePos = event->pos();
   }
+  QQuickItem::mousePressEvent(event);
 }
 
 void GLPlotItem::mouseMoveEvent(QMouseEvent *event) {
-  // if (m_panning) {
-  //   QPointF delta = event->pos() - m_lastMousePos;
-  //   m_offsetX -= delta.x() / m_scaleX;
-  //   m_offsetY += delta.y() / m_scaleY;
-  //   m_lastMousePos = event->pos();
-  //   update();
-  // }
   if (m_panning) {
-    QPointF delta = event->pos() - m_lastMousePos;
-    // 修正：拖拽方向与鼠标移动一致（直觉式）
-    m_offsetX += delta.x() / m_scaleX;
-    m_offsetY += delta.y() / m_scaleY;
-    m_lastMousePos = event->pos();
+    QPointF delta = event->position() - m_lastMousePos;
+    m_lastMousePos = event->position();
+
+    // 计算拖拽偏移
+    qreal deltaX = delta.x() / (m_scaleX * m_scaleXOnly);
+    qreal deltaY = delta.y() / m_scaleY;
+
+    // 判断是否按住Shift键，只在X轴方向平移
+    if (event->modifiers() & Qt::ShiftModifier) {
+      m_offsetX += deltaX;
+    } else {
+      // 正常平移，同时在X和Y轴方向
+      m_offsetX += deltaX;
+      m_offsetY -= deltaY;  // Y轴方向相反（屏幕坐标系转数据坐标系）
+    }
+
+    // 标记需要重新采样
+    m_needsResample = true;
     update();
   }
+
+  // 更新鼠标数据位置
+  mouse_data_pos_.setX(event->position().x() / (m_scaleX * m_scaleXOnly) -
+                       m_offsetX);
+  mouse_data_pos_.setY((height() - event->position().y()) / m_scaleY -
+                       m_offsetY);
+  m_mouseScreenPos = event->position();
+
+  // 更新十字线
+  bool found;
+  m_hoveredPoint = findNearestPointOnCurve(event->position(), 10, found);
+  emit hoveredPointChanged();
+  emit mousePositionChanged();
+
+  QQuickItem::mouseMoveEvent(event);
 }
 
 void GLPlotItem::mouseReleaseEvent(QMouseEvent *event) {
   if (event->button() == Qt::LeftButton) {
     m_panning = false;
   }
+  QQuickItem::mouseReleaseEvent(event);
 }
 
 void GLPlotItem::wheelEvent(QWheelEvent *event) {
-  // 在鼠标位置为中心缩放，保持鼠标下的数据点位置不变
-  const qreal delta = event->angleDelta().y();  // 正为向上滚轮
+  const qreal delta = event->angleDelta().y();
   if (qFuzzyIsNull(delta)) return;
-  qreal factor = delta > 0 ? 1.1 : 0.9;
 
-  // 限制缩放范围
-  const qreal minScale = 0.1;
-  const qreal maxScale = 100.0;
-
-  QPointF pos = event->position();  // 屏幕坐标（item 内）
-  // 计算鼠标下的数据坐标（缩放前）
-  qreal dataX_before = pos.x() / m_scaleX - m_offsetX;
-  qreal dataY_before = (height() - pos.y()) / m_scaleY - m_offsetY;
-
-  // 检查Shift键是否按下 - 仅调整X轴缩放
+  // Check if Shift key is pressed - do horizontal panning
   if (event->modifiers() & Qt::ShiftModifier) {
-    m_scaleXOnly *= factor;
-    m_scaleXOnly = qBound(minScale, m_scaleXOnly, maxScale);
+    // Pan left or right based on wheel direction
+    qreal panStep = width() * 0.05 / (m_scaleX * m_scaleXOnly);
 
-    // 保持鼠标位置不变
-    m_offsetX = pos.x() / (m_scaleX * m_scaleXOnly) - dataX_before;
+    if (delta > 0)
+      m_offsetX -= panStep;
+    else
+      m_offsetX += panStep;
   } else {
-    // 同时缩放XY轴
+    // Normal zooming behavior
+    qreal factor = delta > 0 ? 1.1 : 0.9;
+    const qreal minScale = 0.1;
+    const qreal maxScale = 100.0;
+
+    QPointF pos = event->position();
+    qreal dataX_before = pos.x() / (m_scaleX * m_scaleXOnly) - m_offsetX;
+    qreal dataY_before = (height() - pos.y()) / m_scaleY - m_offsetY;
+
+    // Scale both axes
     m_scaleX *= factor;
     m_scaleY *= factor;
     m_scaleX = qBound(minScale, m_scaleX, maxScale);
     m_scaleY = qBound(minScale, m_scaleY, maxScale);
 
-    // 保持鼠标位置不变
+    // Keep mouse position unchanged
     m_offsetX = pos.x() / (m_scaleX * m_scaleXOnly) - dataX_before;
     m_offsetY = (height() - pos.y()) / m_scaleY - dataY_before;
   }
 
+  // 标记需要重新采样
+  m_needsResample = true;
   update();
 }
 
@@ -700,152 +443,8 @@ void GLPlotItem::hoverLeaveEvent(QHoverEvent *event) {
   update();
 }
 
-// void GLPlotItem::hoverMoveEvent(QHoverEvent *event) {
-//   QPointF mousePos = event->pos();
-//   // 在屏幕空间找最近点（阈值以像素为单位）
-//   const qreal thresh = 10.0;  // 像素阈值
-//   qreal bestDist2 = std::numeric_limits<qreal>::infinity();
-//   int bestIdx = -1;
-//   for (int i = 0; i < m_points.size(); ++i) {
-//     qreal sx = (m_points[i].x() + m_offsetX) * m_scaleX;
-//     qreal sy = height() - (m_points[i].y() + m_offsetY) * m_scaleY;
-//     qreal dx = sx - mousePos.x();
-//     qreal dy = sy - mousePos.y();
-//     qreal d2 = dx * dx + dy * dy;
-//     if (d2 < bestDist2) {
-//       bestDist2 = d2;
-//       bestIdx = i;
-//     }
-//   }
-
-//   if (bestIdx >= 0 && bestDist2 <= thresh * thresh) {
-//     QPointF newHover = m_points[bestIdx];
-//     // if (newHover != m_hoveredPoint) {
-//     //   m_hoveredPoint = newHover;
-//     //   emit hoveredPointChanged();
-//     // }
-//     if (qIsNaN(m_hoveredPoint.x()) || newHover != m_hoveredPoint) {
-//       m_hoveredPoint = newHover;
-//       emit hoveredPointChanged();
-//     }
-//   } else {
-//     // if (!qFuzzyIsNull(m_hoveredPoint.x()) ||
-//     //     !qFuzzyIsNull(m_hoveredPoint.y())) {
-//     //   m_hoveredPoint = QPointF();
-//     //   emit hoveredPointChanged();
-//     // }
-//     if (!qIsNaN(m_hoveredPoint.x()) || !qIsNaN(m_hoveredPoint.y())) {
-//       m_hoveredPoint = QPointF(qQNaN(), qQNaN());
-//       emit hoveredPointChanged();
-//     }
-//   }
-// }
-
-// void GLPlotItem::hoverMoveEvent(QHoverEvent *event) {
-//   QPointF mousePos = event->pos();
-//   // 记录屏幕位置用于 crosshair 绘制（直接用屏幕坐标）
-//   m_mouseScreenPos = mousePos;
-
-//   // 实时计算鼠标对应的数据坐标（无阈值限制）
-//   qreal dataX = mousePos.x() / m_scaleX - m_offsetX;
-//   qreal dataY = (height() - mousePos.y()) / m_scaleY - m_offsetY;
-//   QPointF newMouseDataPos(dataX, dataY);
-//   if (qIsNaN(mouse_data_pos_.x()) || newMouseDataPos != mouse_data_pos_) {
-//     mouse_data_pos_ = newMouseDataPos;
-//     emit mousePositionChanged();
-//     update();  // 需要重绘 crosshair
-//   }
-
-//   // 同时按原来的逻辑寻找最近点（用于 hasHoveredPoint / hoveredPoint）
-//   const qreal thresh = 10.0;  // 像素阈值
-//   qreal bestDist2 = std::numeric_limits<qreal>::infinity();
-//   int bestIdx = -1;
-//   for (int i = 0; i < m_points.size(); ++i) {
-//     qreal sx = (m_points[i].x() + m_offsetX) * m_scaleX;
-//     qreal sy = height() - (m_points[i].y() + m_offsetY) * m_scaleY;
-//     qreal dx = sx - mousePos.x();
-//     qreal dy = sy - mousePos.y();
-//     qreal d2 = dx * dx + dy * dy;
-//     if (d2 < bestDist2) {
-//       bestDist2 = d2;
-//       bestIdx = i;
-//     }
-//   }
-
-//   if (bestIdx >= 0 && bestDist2 <= thresh * thresh) {
-//     QPointF newHover = m_points[bestIdx];
-//     if (qIsNaN(m_hoveredPoint.x()) || newHover != m_hoveredPoint) {
-//       m_hoveredPoint = newHover;
-//       emit hoveredPointChanged();
-//     }
-//   } else {
-//     if (!qIsNaN(m_hoveredPoint.x()) || !qIsNaN(m_hoveredPoint.y())) {
-//       m_hoveredPoint = QPointF(qQNaN(), qQNaN());
-//       emit hoveredPointChanged();
-//     }
-//   }
-// }
-
-// void GLPlotItem::hoverMoveEvent(QHoverEvent *event) {
-//   QPointF mousePos = event->pos();
-//   m_mouseScreenPos = mousePos;
-
-//   // 实时鼠标对应数据坐标
-//   qreal dataX = mousePos.x() / m_scaleX - m_offsetX;
-//   qreal dataY = (height() - mousePos.y()) / m_scaleY - m_offsetY;
-//   QPointF newMouseDataPos(dataX, dataY);
-//   if (qIsNaN(mouse_data_pos_.x()) || newMouseDataPos != mouse_data_pos_) {
-//     mouse_data_pos_ = newMouseDataPos;
-//     emit mousePositionChanged();
-//     update();
-//   }
-
-//   // 二分查找最近点（x 单调）
-//   const qreal thresh = 10.0;  // 像素阈值
-//   int n = m_points.size();
-//   int bestIdx = -1;
-//   if (n > 0) {
-//     // 找第一个 >= dataX
-//     int l = 0, r = n - 1;
-//     while (l < r) {
-//       int mid = (l + r) / 2;
-//       if (m_points[mid].x() < dataX)
-//         l = mid + 1;
-//       else
-//         r = mid;
-//     }
-//     bestIdx = l;
-//     if (l > 0) {
-//       if (qAbs(m_points[l - 1].x() - dataX) < qAbs(m_points[l].x() - dataX))
-//         bestIdx = l - 1;
-//     }
-//     // 计算屏幕距离判定阈值
-//     qreal sx = (m_points[bestIdx].x() + m_offsetX) * m_scaleX;
-//     qreal sy = height() - (m_points[bestIdx].y() + m_offsetY) * m_scaleY;
-//     qreal dx = sx - mousePos.x();
-//     qreal dy = sy - mousePos.y();
-//     qreal d2 = dx * dx + dy * dy;
-//     if (!(d2 <= thresh * thresh)) bestIdx = -1;
-//   }
-
-//   if (bestIdx >= 0) {
-//     QPointF newHover = m_points[bestIdx];
-//     if (qIsNaN(m_hoveredPoint.x()) || newHover != m_hoveredPoint) {
-//       m_hoveredPoint = newHover;
-//       emit hoveredPointChanged();
-//       update();
-//     }
-//   } else {
-//     if (!qIsNaN(m_hoveredPoint.x()) || !qIsNaN(m_hoveredPoint.y())) {
-//       m_hoveredPoint = QPointF(qQNaN(), qQNaN());
-//       emit hoveredPointChanged();
-//       update();
-//     }
-//   }
-// }
-
 void GLPlotItem::hoverMoveEvent(QHoverEvent *event) {
-  QPointF mousePos = event->pos();
+  QPointF mousePos = event->position();  // 使用 position() 而不是 pos()
   m_mouseScreenPos = mousePos;
 
   // 实时鼠标对应数据坐标
@@ -879,214 +478,135 @@ void GLPlotItem::hoverMoveEvent(QHoverEvent *event) {
   }
 }
 
-// void GLPlotItem::drawAxisTicks(QSGNode *parent) {
-//   if (!parent) return;
-
-//   const int numXTicks = 10;  // X轴刻度数量
-//   const int numYTicks = 5;   // Y轴刻度数量
-
-//   // 计算范围
-//   qreal minX = m_offsetX;
-//   qreal maxX = minX + width() / (m_scaleX * m_scaleXOnly);
-//   qreal minY = m_offsetY;
-//   qreal maxY = minY + height() / m_scaleY;
-
-//   // X轴刻度范围计算
-//   qreal xRange = maxX - minX;
-//   qreal xStep = xRange / numXTicks;
-//   // 美化步长，使用更友好的数字（1, 2, 5, 10等）
-//   qreal powerX = qPow(10, qFloor(qLn(xStep) / qLn(10)));
-//   xStep = qRound(xStep / powerX) * powerX;
-//   if (xStep <= 0) xStep = 1.0;
-
-//   // Y轴刻度同理
-//   qreal yRange = maxY - minY;
-//   qreal yStep = yRange / numYTicks;
-//   qreal powerY = qPow(10, qFloor(qLn(yStep) / qLn(10)));
-//   yStep = qRound(yStep / powerY) * powerY;
-//   if (yStep <= 0) yStep = 1.0;
-
-//   // 开始X位置：向下取整到最接近的步长倍数
-//   qreal xStart = qFloor(minX / xStep) * xStep;
-//   qreal yStart = qFloor(minY / yStep) * yStep;
-
-//   // 创建刻度线节点
-//   QSGGeometryNode *ticksNode = new QSGGeometryNode;
-//   // 估算需要的线条数量
-//   int xTickCount = qCeil((maxX - xStart) / xStep) + 1;
-//   int yTickCount = qCeil((maxY - yStart) / yStep) + 1;
-//   int totalLines = xTickCount + yTickCount;
-
-//   auto *ticksGeom =
-//       new QSGGeometry(QSGGeometry::defaultAttributes_Point2D(), totalLines *
-//       2);
-//   ticksGeom->setDrawingMode(GL_LINES);
-//   ticksNode->setGeometry(ticksGeom);
-//   ticksNode->setFlag(QSGNode::OwnsGeometry);
-
-//   auto *ticksMat = new QSGFlatColorMaterial;
-//   ticksMat->setColor(QColor(120, 120, 120, 180));  // 半透明灰色
-//   ticksNode->setMaterial(ticksMat);
-//   ticksNode->setFlag(QSGNode::OwnsMaterial);
-
-//   // 绘制刻度线
-//   auto *vertices = ticksGeom->vertexDataAsPoint2D();
-//   int vIdx = 0;
-
-//   // X轴刻度（垂直线）
-//   for (int i = 0; i < xTickCount && vIdx < totalLines * 2; i++) {
-//     qreal x = xStart + i * xStep;
-//     qreal screenX = (x + m_offsetX) * m_scaleX * m_scaleXOnly;
-
-//     if (screenX >= 0 && screenX <= width()) {
-//       vertices[vIdx].x = screenX;
-//       vertices[vIdx].y = 0;
-//       vIdx++;
-
-//       vertices[vIdx].x = screenX;
-//       vertices[vIdx].y = height();
-//       vIdx++;
-//     }
-//   }
-
-//   // Y轴刻度（水平线）
-//   for (int i = 0; i < yTickCount && vIdx < totalLines * 2; i++) {
-//     qreal y = yStart + i * yStep;
-//     qreal screenY = height() - (y + m_offsetY) * m_scaleY;
-
-//     if (screenY >= 0 && screenY <= height()) {
-//       vertices[vIdx].x = 0;
-//       vertices[vIdx].y = screenY;
-//       vIdx++;
-
-//       vertices[vIdx].x = width();
-//       vertices[vIdx].y = screenY;
-//       vIdx++;
-//     }
-//   }
-
-//   // 如果实际使用的顶点数少于分配的数量，重新调整大小
-//   if (vIdx < totalLines * 2) {
-//     ticksGeom->allocate(vIdx);
-//   }
-
-//   parent->appendChildNode(ticksNode);
-// }
 void GLPlotItem::drawAxisTicks(QSGNode *parent) {
-  if (!parent) return;
+  if (!parent || width() <= 0 || height() <= 0) return;
 
-  const int numXTicks = 10;  // X轴刻度数量
-  const int numYTicks = 5;   // Y轴刻度数量
+  const qreal margin = 40;  // 为坐标轴标签留出空间
+  QColor gridColor(120, 120, 120, 80);
+  QColor axisColor(200, 200, 200, 200);
 
-  // 计算范围（添加安全检查，避免除零）
-  qreal minX = m_offsetX;
-  qreal maxX =
-      minX + width() / qMax(1e-10, m_scaleX * m_scaleXOnly);  // 避免除零
-  qreal minY = m_offsetY;
-  qreal maxY = minY + height() / qMax(1e-10, m_scaleY);  // 避免除零
+  // 计算可见数据范围
+  qreal leftDataX = -m_offsetX;
+  qreal rightDataX = width() / (m_scaleX * m_scaleXOnly) - m_offsetX;
+  qreal bottomDataY = -(height() - margin) / m_scaleY - m_offsetY;
+  qreal topDataY = -margin / m_scaleY - m_offsetY;
 
-  // X轴刻度范围计算（添加安全检查）
-  qreal xRange = maxX - minX;
-  if (xRange <= 0) xRange = 1.0;  // 确保正值
-  qreal xStep = xRange / numXTicks;
-  // 美化步长，使用更友好的数字（1, 2, 5, 10等），添加安全检查
-  if (xStep > 0) {
-    qreal powerX = qPow(10, qFloor(qLn(xStep) / qLn(10)));
-    xStep = qRound(xStep / powerX) * powerX;
+  // 计算合适的刻度间隔
+  qreal xRange = rightDataX - leftDataX;
+  qreal yRange = topDataY - bottomDataY;
+  qreal xTickSpacing = calculateNiceTickSpacing(xRange, 12);  // 增加刻度密度
+  qreal yTickSpacing = calculateNiceTickSpacing(yRange, 8);
+
+  // 绘制主要坐标轴
+  // X轴 (y=0 基准线)
+  qreal zeroY = height() - (0.0 + m_offsetY) * m_scaleY;
+  if (zeroY >= margin && zeroY <= height() - margin) {
+    QSGGeometryNode *xAxisNode = new QSGGeometryNode;
+    QSGGeometry *xAxisGeom =
+        new QSGGeometry(QSGGeometry::defaultAttributes_Point2D(), 2);
+    xAxisGeom->setDrawingMode(GL_LINES);
+    xAxisGeom->setLineWidth(2.0f);
+
+    auto *xAxisVertices = xAxisGeom->vertexDataAsPoint2D();
+    xAxisVertices[0].x = margin;
+    xAxisVertices[0].y = zeroY;
+    xAxisVertices[1].x = width() - margin;
+    xAxisVertices[1].y = zeroY;
+
+    QSGFlatColorMaterial *xAxisMaterial = new QSGFlatColorMaterial;
+    xAxisMaterial->setColor(axisColor);
+    xAxisNode->setGeometry(xAxisGeom);
+    xAxisNode->setMaterial(xAxisMaterial);
+    xAxisNode->setFlag(QSGNode::OwnsGeometry);
+    xAxisNode->setFlag(QSGNode::OwnsMaterial);
+    parent->appendChildNode(xAxisNode);
   }
-  xStep = qMax(1e-10, xStep);  // 最小步长，避免0
 
-  // Y轴刻度同理
-  qreal yRange = maxY - minY;
-  if (yRange <= 0) yRange = 1.0;  // 确保正值
-  qreal yStep = yRange / numYTicks;
-  if (yStep > 0) {
-    qreal powerY = qPow(10, qFloor(qLn(yStep) / qLn(10)));
-    yStep = qRound(yStep / powerY) * powerY;
+  // Y轴 (x=0)
+  qreal zeroX = (0.0 + m_offsetX) * m_scaleX * m_scaleXOnly;
+  if (zeroX >= margin && zeroX <= width() - margin) {
+    QSGGeometryNode *yAxisNode = new QSGGeometryNode;
+    QSGGeometry *yAxisGeom =
+        new QSGGeometry(QSGGeometry::defaultAttributes_Point2D(), 2);
+    yAxisGeom->setDrawingMode(GL_LINES);
+    yAxisGeom->setLineWidth(2.0f);
+
+    auto *yAxisVertices = yAxisGeom->vertexDataAsPoint2D();
+    yAxisVertices[0].x = zeroX;
+    yAxisVertices[0].y = margin;
+    yAxisVertices[1].x = zeroX;
+    yAxisVertices[1].y = height() - margin;
+
+    QSGFlatColorMaterial *yAxisMaterial = new QSGFlatColorMaterial;
+    yAxisMaterial->setColor(axisColor);
+    yAxisNode->setGeometry(yAxisGeom);
+    yAxisNode->setMaterial(yAxisMaterial);
+    yAxisNode->setFlag(QSGNode::OwnsGeometry);
+    yAxisNode->setFlag(QSGNode::OwnsMaterial);
+    parent->appendChildNode(yAxisNode);
   }
-  yStep = qMax(1e-10, yStep);  // 最小步长，避免0
 
-  // 开始位置：向下取整到最接近的步长倍数
-  qreal xStart = qFloor(minX / xStep) * xStep;
-  qreal yStart = qFloor(minY / yStep) * yStep;
-
-  // 计算刻度数量（确保至少1个，避免消失）
-  int xTickCount = qMax(1, qCeil((maxX - xStart) / xStep) + 1);
-  int yTickCount = qMax(1, qCeil((maxY - yStart) / yStep) + 1);
-  int totalLines = xTickCount + yTickCount;
-
-  // 创建刻度线节点
-  QSGGeometryNode *ticksNode = new QSGGeometryNode;
-  auto *ticksGeom =
-      new QSGGeometry(QSGGeometry::defaultAttributes_Point2D(), totalLines * 2);
-  ticksGeom->setDrawingMode(GL_LINES);
-  ticksNode->setGeometry(ticksGeom);
-  ticksNode->setFlag(QSGNode::OwnsGeometry);
-
-  auto *ticksMat = new QSGFlatColorMaterial;
-  ticksMat->setColor(QColor(120, 120, 120, 180));  // 半透明灰色
-  ticksNode->setMaterial(ticksMat);
-  ticksNode->setFlag(QSGNode::OwnsMaterial);
-
-  // 绘制刻度线
-  auto *vertices = ticksGeom->vertexDataAsPoint2D();
-  int vIdx = 0;
-
-  // X轴刻度（垂直线）
-  for (int i = 0; i < xTickCount && vIdx < totalLines * 2; i++) {
-    qreal x = xStart + i * xStep;
+  // 绘制X轴刻度和网格线
+  qreal xStart = qFloor(leftDataX / xTickSpacing) * xTickSpacing;
+  for (qreal x = xStart; x <= rightDataX + xTickSpacing; x += xTickSpacing) {
     qreal screenX = (x + m_offsetX) * m_scaleX * m_scaleXOnly;
+    if (screenX < margin || screenX > width() - margin) continue;
 
-    // 只绘制可见范围内的线
-    if (screenX >= -10 && screenX <= width() + 10) {  // 稍微扩展范围
-      vertices[vIdx].x = screenX;
-      vertices[vIdx].y = 0;
-      vIdx++;
-      vertices[vIdx].x = screenX;
-      vertices[vIdx].y = height();
-      vIdx++;
-    }
+    // 垂直网格线
+    QSGGeometryNode *vLineNode = new QSGGeometryNode;
+    QSGGeometry *vLineGeom =
+        new QSGGeometry(QSGGeometry::defaultAttributes_Point2D(), 2);
+    vLineGeom->setDrawingMode(GL_LINES);
+    vLineGeom->setLineWidth(1.0f);
+
+    auto *vertices = vLineGeom->vertexDataAsPoint2D();
+    vertices[0].x = screenX;
+    vertices[0].y = margin;
+    vertices[1].x = screenX;
+    vertices[1].y = height() - margin;
+
+    QSGFlatColorMaterial *material = new QSGFlatColorMaterial;
+    material->setColor(gridColor);
+    vLineNode->setGeometry(vLineGeom);
+    vLineNode->setMaterial(material);
+    vLineNode->setFlag(QSGNode::OwnsGeometry);
+    vLineNode->setFlag(QSGNode::OwnsMaterial);
+    parent->appendChildNode(vLineNode);
   }
 
-  // Y轴刻度（水平线）
-  for (int i = 0; i < yTickCount && vIdx < totalLines * 2; i++) {
-    qreal y = yStart + i * yStep;
+  // 绘制Y轴刻度和网格线
+  qreal yStart = qFloor(bottomDataY / yTickSpacing) * yTickSpacing;
+  for (qreal y = yStart; y <= topDataY + yTickSpacing; y += yTickSpacing) {
     qreal screenY = height() - (y + m_offsetY) * m_scaleY;
+    if (screenY < margin || screenY > height() - margin) continue;
 
-    // 只绘制可见范围内的线
-    if (screenY >= -10 && screenY <= height() + 10) {  // 稍微扩展范围
-      vertices[vIdx].x = 0;
-      vertices[vIdx].y = screenY;
-      vIdx++;
-      vertices[vIdx].x = width();
-      vertices[vIdx].y = screenY;
-      vIdx++;
-    }
+    // 水平网格线
+    QSGGeometryNode *hLineNode = new QSGGeometryNode;
+    QSGGeometry *hLineGeom =
+        new QSGGeometry(QSGGeometry::defaultAttributes_Point2D(), 2);
+    hLineGeom->setDrawingMode(GL_LINES);
+    hLineGeom->setLineWidth(1.0f);
+
+    auto *vertices = hLineGeom->vertexDataAsPoint2D();
+    vertices[0].x = margin;
+    vertices[0].y = screenY;
+    vertices[1].x = width() - margin;
+    vertices[1].y = screenY;
+
+    QSGFlatColorMaterial *material = new QSGFlatColorMaterial;
+    material->setColor(gridColor);
+    hLineNode->setGeometry(hLineGeom);
+    hLineNode->setMaterial(material);
+    hLineNode->setFlag(QSGNode::OwnsGeometry);
+    hLineNode->setFlag(QSGNode::OwnsMaterial);
+    parent->appendChildNode(hLineNode);
   }
-
-  // 调整实际顶点数（避免浪费内存）
-  if (vIdx < totalLines * 2 && vIdx > 0) {
-    ticksGeom->allocate(vIdx);
-  } else if (vIdx == 0) {
-    // 如果没有有效顶点，至少绘制一条中心线（避免完全消失）
-    ticksGeom->allocate(4);
-    vertices[0].x = width() / 2;
-    vertices[0].y = 0;
-    vertices[1].x = width() / 2;
-    vertices[1].y = height();
-    vertices[2].x = 0;
-    vertices[2].y = height() / 2;
-    vertices[3].x = width();
-    vertices[3].y = height() / 2;
-  }
-
-  parent->appendChildNode(ticksNode);
 }
 
 QPointF GLPlotItem::findNearestPointOnCurve(const QPointF &mousePos,
                                             qreal maxDist, bool &found) {
   found = false;
-  if (m_points.isEmpty()) return QPointF(qQNaN(), qQNaN());
+  if (m_points.isEmpty()) return QPointF(qQNaN(), qQNaN());  // 添加缺失的return
 
   // 屏幕坐标转换到数据坐标
   qreal dataX = mousePos.x() / (m_scaleX * m_scaleXOnly) - m_offsetX;
@@ -1095,7 +615,7 @@ QPointF GLPlotItem::findNearestPointOnCurve(const QPointF &mousePos,
   int n = m_points.size();
   int left = 0, right = n - 1;
   while (left < right) {
-    int mid = left + (right - left) / 2;
+    int mid = (left + right) / 2;
     if (m_points[mid].x() < dataX)
       left = mid + 1;
     else
@@ -1103,64 +623,28 @@ QPointF GLPlotItem::findNearestPointOnCurve(const QPointF &mousePos,
   }
 
   // 找到插入位置后，检查前后范围内的一些点
-  const int checkRange = 50;  // 检查范围
+  const int checkRange = 50;
   int start = qMax(0, left - checkRange);
   int end = qMin(n - 1, left + checkRange);
 
-  qreal minDist = maxDist * maxDist;  // 平方距离阈值
+  qreal minDist = maxDist * maxDist;
   QPointF nearest(qQNaN(), qQNaN());
   int bestIdx = -1;
 
-  // 检查点与线段的距离
-  for (int i = start; i < end; i++) {
-    // 先检查直接点距离
-    qreal sx = (m_points[i].x() + m_offsetX) * m_scaleX * m_scaleXOnly;
-    qreal sy = height() - (m_points[i].y() + m_offsetY) * m_scaleY;
-    qreal dx = sx - mousePos.x();
-    qreal dy = sy - mousePos.y();
+  // 检查点与鼠标位置的距离
+  for (int i = start; i <= end; i++) {
+    // 将数据点转换为屏幕坐标
+    qreal screenX = (m_points[i].x() + m_offsetX) * m_scaleX * m_scaleXOnly;
+    qreal screenY = height() - (m_points[i].y() + m_offsetY) * m_scaleY;
+
+    qreal dx = screenX - mousePos.x();
+    qreal dy = screenY - mousePos.y();
     qreal dist2 = dx * dx + dy * dy;
 
     if (dist2 < minDist) {
       minDist = dist2;
-      bestIdx = i;
       nearest = m_points[i];
-    }
-
-    // 如果有下一个点，计算线段距离
-    if (i < end - 1) {
-      qreal sx2 = (m_points[i + 1].x() + m_offsetX) * m_scaleX * m_scaleXOnly;
-      qreal sy2 = height() - (m_points[i + 1].y() + m_offsetY) * m_scaleY;
-
-      // 计算点到线段距离（向量投影方法）
-      QPointF p1(sx, sy);
-      QPointF p2(sx2, sy2);
-      QPointF mp(mousePos);
-
-      QPointF segment = p2 - p1;
-      qreal segmentLen2 = segment.x() * segment.x() + segment.y() * segment.y();
-
-      if (segmentLen2 > 0) {
-        qreal t = QPointF::dotProduct(mp - p1, segment) / segmentLen2;
-        if (t >= 0 && t <= 1) {
-          // 鼠标在线段投影上
-          QPointF projection = p1 + t * segment;
-          qreal projDist2 =
-              (projection.x() - mp.x()) * (projection.x() - mp.x()) +
-              (projection.y() - mp.y()) * (projection.y() - mp.y());
-
-          if (projDist2 < minDist) {
-            minDist = projDist2;
-            // 线性插值找出对应数据点
-            qreal dataT = t;
-            qreal interpX = m_points[i].x() +
-                            dataT * (m_points[i + 1].x() - m_points[i].x());
-            qreal interpY = m_points[i].y() +
-                            dataT * (m_points[i + 1].y() - m_points[i].y());
-            nearest = QPointF(interpX, interpY);
-            bestIdx = i;
-          }
-        }
-      }
+      bestIdx = i;
     }
   }
 
@@ -1170,4 +654,153 @@ QPointF GLPlotItem::findNearestPointOnCurve(const QPointF &mousePos,
   }
 
   return nearest;
+}
+
+// 计算最优采样数量
+int GLPlotItem::calculateOptimalSampleCount() const {
+  // 基于屏幕宽度和像素密度计算
+  int screenWidth = static_cast<int>(width());
+  int pixelDensity = 2;  // 每像素2个点已经足够平滑
+  int optimalCount = screenWidth * pixelDensity;
+
+  // 限制最大采样数量以控制内存
+  return qMin(optimalCount, 10000);
+}
+
+// 获取可见区域的点
+QVector<QPointF> GLPlotItem::getVisiblePoints() const {
+  if (m_points.isEmpty()) return QVector<QPointF>();
+
+  // 计算可见区域的数据范围
+  qreal leftDataX = -m_offsetX;
+  qreal rightDataX = width() / (m_scaleX * m_scaleXOnly) - m_offsetX;
+
+  // 找到可见范围内的点
+  QVector<QPointF> visiblePoints;
+  visiblePoints.reserve(m_points.size() / 4);  // 预分配空间
+
+  for (const QPointF &point : m_points) {
+    if (point.x() >= leftDataX && point.x() <= rightDataX) {
+      visiblePoints.append(point);
+    }
+  }
+
+  return visiblePoints;
+}
+
+// 更新采样点
+void GLPlotItem::updateSampledPoints() {
+  if (!m_needsResample && qAbs(m_scaleX - m_lastViewportScale) < 0.1) {
+    return;  // 视口变化不大，无需重新采样
+  }
+
+  QVector<QPointF> visiblePoints = getVisiblePoints();
+  int targetCount = calculateOptimalSampleCount();
+
+  if (visiblePoints.size() <= targetCount) {
+    m_sampledPoints = visiblePoints;
+  } else {
+    // 执行智能采样
+    m_sampledPoints.clear();
+    m_sampledPoints.reserve(targetCount);
+
+    // 使用均匀采样
+    qreal step = static_cast<qreal>(visiblePoints.size()) / targetCount;
+    for (int i = 0; i < targetCount; ++i) {
+      int index = static_cast<int>(i * step);
+      if (index < visiblePoints.size()) {
+        m_sampledPoints.append(visiblePoints[index]);
+      }
+    }
+  }
+
+  m_needsResample = false;
+  m_lastViewportScale = m_scaleX;
+}
+
+// 计算合适的刻度间隔
+qreal GLPlotItem::calculateNiceTickSpacing(qreal range, int targetTicks) const {
+  if (range <= 0) return 1.0;
+
+  qreal roughSpacing = range / targetTicks;
+  qreal magnitude = qPow(10, qFloor(qLn(roughSpacing) / qLn(10)));
+  qreal normalizedSpacing = roughSpacing / magnitude;
+
+  qreal niceSpacing;
+  if (normalizedSpacing <= 1.0) {
+    niceSpacing = 1.0;
+  } else if (normalizedSpacing <= 2.0) {
+    niceSpacing = 2.0;
+  } else if (normalizedSpacing <= 5.0) {
+    niceSpacing = 5.0;
+  } else {
+    niceSpacing = 10.0;
+  }
+
+  return niceSpacing * magnitude;
+}
+
+QString GLPlotItem::formatAxisValue(qreal value) const {
+  // 根据数值大小选择合适的格式
+  if (qAbs(value) < 0.01) {
+    return QString::number(value, 'e', 2);
+  } else if (qAbs(value) < 1000) {
+    return QString::number(value, 'f', 2);
+  } else {
+    return QString::number(value, 'e', 2);
+  }
+}
+
+void GLPlotItem::updateAxisTicks() {
+  const qreal margin = 40;
+
+  // 计算可见数据范围
+  qreal leftDataX = -m_offsetX;
+  qreal rightDataX = width() / (m_scaleX * m_scaleXOnly) - m_offsetX;
+  qreal bottomDataY = -(height() - margin) / m_scaleY - m_offsetY;
+  qreal topDataY = -margin / m_scaleY - m_offsetY;
+
+  // 更新X轴刻度 - 确保标签在基准线位置
+  m_xAxisTicks.clear();
+  qreal xRange = rightDataX - leftDataX;
+  qreal xTickSpacing = calculateNiceTickSpacing(xRange, 12);
+  qreal xStart = qFloor(leftDataX / xTickSpacing) * xTickSpacing;
+
+  // X轴基准线的屏幕Y坐标
+  qreal baselineY = height() - (0.0 + m_offsetY) * m_scaleY;
+  baselineY = qBound(margin, baselineY, height() - margin);
+
+  for (qreal x = xStart; x <= rightDataX + xTickSpacing; x += xTickSpacing) {
+    qreal screenX = (x + m_offsetX) * m_scaleX * m_scaleXOnly;
+    if (screenX >= margin && screenX <= width() - margin) {
+      QVariantMap tick;
+      tick["position"] = screenX;
+      tick["yPosition"] = baselineY + 15;  // 在基准线下方15像素显示标签
+      tick["label"] = formatAxisValue(x);
+      m_xAxisTicks.append(tick);
+    }
+  }
+
+  // 更新Y轴刻度 - 确保标签在Y轴位置
+  m_yAxisTicks.clear();
+  qreal yRange = topDataY - bottomDataY;
+  qreal yTickSpacing = calculateNiceTickSpacing(yRange, 8);
+  qreal yStart = qFloor(bottomDataY / yTickSpacing) * yTickSpacing;
+
+  // Y轴的屏幕X坐标
+  qreal yAxisX = (0.0 + m_offsetX) * m_scaleX * m_scaleXOnly;
+  yAxisX = qBound(margin, yAxisX, width() - margin);
+
+  for (qreal y = yStart; y <= topDataY + yTickSpacing; y += yTickSpacing) {
+    qreal screenY = height() - (y + m_offsetY) * m_scaleY;
+    if (screenY >= margin && screenY <= height() - margin) {
+      QVariantMap tick;
+      tick["position"] = screenY;
+      tick["xPosition"] = yAxisX - 35;  // 在Y轴左侧35像素显示标签
+      tick["label"] = formatAxisValue(y);
+      m_yAxisTicks.append(tick);
+    }
+  }
+
+  emit axisTicksChanged();
 }
